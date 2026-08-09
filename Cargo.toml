@@ -3,6 +3,11 @@ name = "xdp-loader"
 version = "3.0.5"
 edition = "2024"
 
+[features]
+default = ["ip_blacklist", "prometheus_metrics"]
+ip_blacklist = []
+prometheus_metrics = []
+
 # userspace loader lives in loader/ instead of the default src/
 [[bin]]
 name = "xdp-loader"

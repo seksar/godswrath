@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use log::{error, info};
+use log::{error, info, warn};
 
 use config::Config;
 use shutdown::Shutdown;
@@ -26,7 +26,7 @@ Options:
   -h, --help           Print help
   -V, --version        Print version
   
- Visit us on  https://godswrath.sbs";
+Visit us on  https://godswrath.sbs";
 
 #[derive(Debug)]
 struct Args {
@@ -90,8 +90,7 @@ fn main() {
         return;
     }
 
-    // the log level lives in the config, so it must be loaded before logging
-    // is up; until then errors can only go to stderr directly
+
     let config = match Config::load(Path::new(&args.config)) {
         Ok(config) => config,
         Err(e) => {
@@ -116,7 +115,7 @@ fn main() {
     }
 
     shutdown.trigger();
-    info!("Good bye!");
+    info!("Good bye seks you :)");
 
     // a failed run must be visible to service managers (systemd
     // Restart=on-failure) and scripts, not only in the log
@@ -125,16 +124,31 @@ fn main() {
     }
 }
 
-/// Attaches the XDP filter and keeps it alive until shutdown is triggered.
-/// Dropping the `Ebpf` handle on return detaches the filter again.
+
 fn run(args: &Args, config: &Config, shutdown: &Arc<Shutdown>) -> Result<()> {
     let interface = args
         .interface
         .as_deref()
         .context("interface is required unless --license is specified")?;
 
-    // keep the handle alive until the end of this function: dropping it
-    // detaches the XDP program
+    
+    let remove_pin_if_exists = |name: &str| {
+        let path = format!("/sys/fs/bpf/{}", name);
+        if Path::new(&path).exists() {
+            match std::fs::remove_file(&path) {
+                Ok(_) => info!("Removed existing pin: {}", path),
+                Err(e) => warn!("Failed to remove existing pin {}: {}", path, e),
+            }
+        }
+    };
+
+    remove_pin_if_exists("player_connection_map");
+    remove_pin_if_exists("connection_throttle");
+    #[cfg(feature = "prometheus_metrics")]
+    remove_pin_if_exists("stats_map");
+    #[cfg(feature = "ip_blacklist")]
+    remove_pin_if_exists("ip_blacklist");
+
     let mut ebpf = ebpf::load_and_attach(interface, config)?;
     let stats_thread = metrics::start(&mut ebpf, config, shutdown)?;
 

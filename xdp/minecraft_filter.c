@@ -34,8 +34,17 @@
 #endif
 
 /* ------------------------------------------------------------------------
- * Connection tracking of unverified connections
+ * Connection tracking of unverified connections and blacklist
  * --------------------------------------------------------------------- */
+#if IP_BLACKLIST
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65535);
+    __type(key, __u32);    // ipv4 address
+    __type(value, __u8);   // 1 = blacklisted
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} ip_blacklist SEC(".maps");
+#endif
 
 struct
 {
@@ -254,6 +263,17 @@ __s32 minecraft_filter(struct xdp_md *ctx)
     const __u64 raw_packet_len = (__u64)(data_end - data);
     count_stats(stats_ptr, INCOMING_BYTES, raw_packet_len);
 
+#if IP_BLACKLIST
+    const __u32 src_ip_check = ip->saddr;
+    const __u8 *blacklisted = bpf_map_lookup_elem(&ip_blacklist, &src_ip_check);
+    if (blacklisted)
+    {
+        count_stats(stats_ptr, BLACKLIST_HIT, 1);
+        count_stats(stats_ptr, DROPPED_BYTES, raw_packet_len);
+        count_stats(stats_ptr, DROPPED_PACKET, 1);
+        return XDP_DROP;
+    }
+#endif
 
     const __u16 ip_tot_len = bpf_ntohs(ip->tot_len);
     const __u32 headers_len = (ip->ihl * 4) + tcp_hdr_len;
@@ -348,9 +368,7 @@ __s32 minecraft_filter(struct xdp_md *ctx)
         goto drop; 
     }
 
-    // [IMPROVEMENT]: Fast-path teardown.. If the client aborts or closes the connection
-    // before validation is complete it immediately deletes the state to free up LRU map capacity
-    // (anti-DDoS measure against RST/FIN floods xd ).
+    // Fast-path teardown
     if (tcp->rst || tcp->fin)
     {
         bpf_map_delete_elem(&conntrack_map, &flow_key);
@@ -359,7 +377,6 @@ __s32 minecraft_filter(struct xdp_md *ctx)
 
     const __u8 *tcp_payload = (const __u8 *)tcp + tcp_hdr_len;
 
-    // [IMPROVEMENT]: Use pre-calculated headers_len safely.
     const __u16 tcp_payload_len = ip_tot_len - headers_len;
     const __u8 *tcp_payload_end = tcp_payload + tcp_payload_len;
 

@@ -42,11 +42,14 @@ pub fn load_and_attach(interface: &str, config: &Config) -> Result<Ebpf> {
         .override_global("HIT_COUNT", &hit_count, true)
         .override_global("HIT_COUNT_RESET_NS", &hit_count_reset_ns, true)
         .override_global("PLAYER_IDLE_NS", &player_idle_ns, true)
+		
+		
         // Replace the placeholder map capacities baked into the object with
         // the configured ones. The names must match the map definitions in
         // xdp/minecraft_filter.c; unlike set_global() there is no must_exist
         // flag, a mismatched name would be silently ignored.
         .map_max_entries("conntrack_map", config.xdp.max_pending_connections)
+		.map_max_entries("ip_blacklist", config.xdp.max_blacklisted_ips)
         .map_max_entries("player_connection_map", config.xdp.max_player_connections)
         .map_max_entries("connection_throttle", config.xdp.max_throttled_ips)
         .load(object)
@@ -92,7 +95,7 @@ pub fn load_and_attach(interface: &str, config: &Config) -> Result<Ebpf> {
     info!("BPF program attached to interface {interface} in {mode} mode ({link:?})");
 
     for (name, _) in ebpf.maps() {
-        info!("Found map: {name}");
+        info!("Found map : {name}");
     }
 
     Ok(ebpf)
