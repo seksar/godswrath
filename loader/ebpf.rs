@@ -33,6 +33,9 @@ pub fn load_and_attach(interface: &str, config: &Config) -> Result<Ebpf> {
     let hit_count: u32 = filter.hit_count;
     let hit_count_reset_ns: u64 = filter.hit_count_reset_secs * 1_000_000_000;
     let player_idle_ns: u64 = filter.player_idle_timeout_secs * 1_000_000_000;
+	let bedrock_enabled: u8 = filter.bedrock_enabled as u8;
+    let bedrock_start_port: u32 = filter.bedrock_start_port as u32;
+    let bedrock_end_port: u32 = filter.bedrock_end_port as u32;
 
     let mut ebpf = EbpfLoader::new()
         .override_global("PROMETHEUS", &prometheus, true)
@@ -42,6 +45,9 @@ pub fn load_and_attach(interface: &str, config: &Config) -> Result<Ebpf> {
         .override_global("HIT_COUNT", &hit_count, true)
         .override_global("HIT_COUNT_RESET_NS", &hit_count_reset_ns, true)
         .override_global("PLAYER_IDLE_NS", &player_idle_ns, true)
+		.override_global("BEDROCK_ENABLED", &bedrock_enabled, true)
+        .override_global("BEDROCK_START_PORT", &bedrock_start_port, true)
+        .override_global("BEDROCK_END_PORT", &bedrock_end_port, true)
 		
 		
         // Replace the placeholder map capacities baked into the object with

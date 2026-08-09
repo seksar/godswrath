@@ -113,6 +113,9 @@ pub struct FilterConfig {
     pub hit_count_reset_secs: u64,
     pub player_idle_timeout_secs: u64,
     pub online_names: bool,
+	pub bedrock_enabled: bool,
+    pub bedrock_start_port: u16,
+    pub bedrock_end_port: u16,
 }
 
 impl Default for FilterConfig {
@@ -124,6 +127,9 @@ impl Default for FilterConfig {
             hit_count_reset_secs: 3,
             player_idle_timeout_secs: 60,
             online_names: true,
+			bedrock_enabled: true,
+            bedrock_start_port: 19132,
+            bedrock_end_port: 19132,
         }
     }
 }
@@ -278,6 +284,18 @@ impl FilterConfig {
                 self.start_port,
                 self.end_port
             );
+        }
+        if self.bedrock_enabled {
+            if self.bedrock_start_port == 0 {
+                bail!("[filter] bedrock_start_port must be >= 1");
+            }
+            if self.bedrock_start_port > self.bedrock_end_port {
+                bail!(
+                    "[filter] bedrock_start_port ({}) must be <= bedrock_end_port ({})",
+                    self.bedrock_start_port,
+                    self.bedrock_end_port
+                );
+            }
         }
         check_range(
             "[filter] hit_count_reset_secs",

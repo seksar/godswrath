@@ -19,6 +19,7 @@
 // size limits, derived from the protocol definitions
 #define UTF8_MAX_BYTES 3
 #define UUID_LEN 16
+#define RAKNET_MAGIC_LEN 16
 
 #define PACKET_ID_MIN MIN_VARINT_BYTES
 #define PACKET_ID_MAX MAX_VARINT_BYTES
@@ -60,7 +61,17 @@
 #define LOGIN_HAS_UUID_LEN 1
 #define LOGIN_DATA_MIN (LOGIN_NAME_LEN_MIN + LOGIN_NAME_DATA_MIN)
 #define LOGIN_DATA_MAX (LOGIN_NAME_LEN_MAX + LOGIN_NAME_DATA_MAX + LOGIN_PUBLIC_KEY_MAX + LOGIN_HAS_UUID_LEN + UUID_LEN)
-
+// RakNet Packet IDs
+#define RAKNET_ID_CONNECTED_PING                     0x00
+#define RAKNET_ID_UNCONNECTED_PING                   0x01
+#define RAKNET_ID_UNCONNECTED_PING_OPEN_CONNECTIONS  0x02
+#define RAKNET_ID_OPEN_CONNECTION_REQUEST_1          0x05
+#define RAKNET_ID_OPEN_CONNECTION_REPLY_1            0x06
+#define RAKNET_ID_OPEN_CONNECTION_REQUEST_2          0x07
+#define RAKNET_ID_OPEN_CONNECTION_REPLY_2            0x08
+#define RAKNET_ID_CONNECTION_REQUEST                 0x09
+#define RAKNET_ID_ACK                                0xc0
+#define RAKNET_ID_NACK                               0xa0
 /*
  * Validates the handshake packet and returns the resulting connection state,
  * or 0 if the packet is invalid. A client may append the status request or
@@ -68,6 +79,94 @@
  * that case a DIRECT_READ_* state is returned and *resume_cursor points at
  * the remaining payload so the caller can continue inspecting it.
  */
+ 
+ static const __u8 RAKNET_MAGIC[16] = {
+    0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe,
+    0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56, 0x78
+};
+// Validates RakNet 16-byte magic header
+static __always_inline __u8 verify_raknet_magic(const __u8 *cursor, const __u8 *payload_end, const void *data_end)
+{
+    CHECK_BOUNDS_OR_RETURN(cursor, RAKNET_MAGIC_LEN, payload_end, data_end);
+    #pragma unroll
+    for (int i = 0; i < RAKNET_MAGIC_LEN; i++)
+    {
+        if (cursor[i] != RAKNET_MAGIC[i])
+            return 0;
+    }
+    return 1;
+}
+static __always_inline __u8 inspect_raknet_unconnected_ping(const __u8 *cursor, const __u8 *payload_end, const void *data_end)
+{
+    const __u8 id = cursor[0];
+    ASSERT_OR_RETURN(id == RAKNET_ID_UNCONNECTED_PING || id == RAKNET_ID_UNCONNECTED_PING_OPEN_CONNECTIONS);
+    
+    // Skip ID (1B) + Timestamp (8B)
+    SKIP_OR_RETURN(cursor, 9, payload_end, data_end);
+
+    if (!verify_raknet_magic(cursor, payload_end, data_end))
+        return 0;
+
+    SKIP_OR_RETURN(cursor, RAKNET_MAGIC_LEN, payload_end, data_end);
+    
+    // Client GUID (8B)
+    SKIP_OR_RETURN(cursor, 8, payload_end, data_end);
+
+    return 1;
+}
+
+static __always_inline __u8 inspect_raknet_open_conn_req_1(const __u8 *cursor, const __u8 *payload_end, const void *data_end)
+{
+    ASSERT_OR_RETURN(cursor[0] == RAKNET_ID_OPEN_CONNECTION_REQUEST_1);
+    SKIP_OR_RETURN(cursor, 1, payload_end, data_end);
+
+    if (!verify_raknet_magic(cursor, payload_end, data_end))
+        return 0;
+
+    SKIP_OR_RETURN(cursor, RAKNET_MAGIC_LEN, payload_end, data_end);
+
+    // Protocol Version (1B)
+    __u8 protocol_version;
+    READ_VAL_OR_RETURN(protocol_version, cursor, payload_end, data_end);
+    
+    // Valid Bedrock RakNet versions are usually >= 10
+    ASSERT_OR_RETURN(protocol_version >= 6);
+
+    return 1;
+}
+static __always_inline __u8 inspect_raknet_open_conn_req_2(const __u8 *cursor, const __u8 *payload_end, const void *data_end)
+{
+    ASSERT_OR_RETURN(cursor[0] == RAKNET_ID_OPEN_CONNECTION_REQUEST_2);
+    SKIP_OR_RETURN(cursor, 1, payload_end, data_end);
+
+    if (!verify_raknet_magic(cursor, payload_end, data_end))
+        return 0;
+
+    SKIP_OR_RETURN(cursor, RAKNET_MAGIC_LEN, payload_end, data_end);
+
+    // Skip IPv4 address structure (1B type + 4B IP + 2B Port = 7B)
+    SKIP_OR_RETURN(cursor, 7, payload_end, data_end);
+
+    // MTU Size (2B) + Client GUID (8B)
+    SKIP_OR_RETURN(cursor, 10, payload_end, data_end);
+
+    return 1;
+}
+
+// Checks if the packet is a valid RakNet Frame Set (0x80 to 0x8d), ACK (0xc0), or NACK (0xa0)
+static __always_inline __u8 inspect_raknet_frame_set(const __u8 *cursor, const __u8 *payload_end, const void *data_end)
+{
+    CHECK_BOUNDS_OR_RETURN(cursor, 1, payload_end, data_end);
+    const __u8 packet_id = cursor[0];
+
+    // Frame set packets range from 0x80 to 0x8d, plus ACK/NACK
+    if ((packet_id >= 0x80 && packet_id <= 0x8d) || packet_id == RAKNET_ID_ACK || packet_id == RAKNET_ID_NACK)
+    {
+        return 1;
+    }
+    return 0;
+}
+
 static __always_inline __s32 inspect_handshake(const __u8 *cursor, const __u8 *payload_end, const void *data_end, __s32 *protocol_version, const __u8 **resume_cursor)
 {
     CHECK_BOUNDS_OR_RETURN(cursor, 1, payload_end, data_end);

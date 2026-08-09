@@ -22,7 +22,11 @@ volatile const __u32 START_PORT = 0;          // first TCP port of the filtered 
 volatile const __u32 END_PORT = 0;            // last TCP port of the filtered range (inclusive)
 volatile const __u32 HIT_COUNT = 0;           // max SYNs per source ip per window, 0 disables the throttle
 volatile const __u64 HIT_COUNT_RESET_NS = 0;  // throttle window length in nanoseconds
-volatile const __u64 PLAYER_IDLE_NS = 0;      // idle check interval for verified connections in nanoseconds;
+volatile const __u64 PLAYER_IDLE_NS = 0;  
+volatile const __u8 BEDROCK_ENABLED = 0;      
+volatile const __u32 BEDROCK_START_PORT = 0;  
+volatile const __u32 BEDROCK_END_PORT = 0;
+    // idle check interval for verified connections in nanoseconds;
                                               // entries are removed after one to two intervals without packets
 
 #endif

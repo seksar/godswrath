@@ -29,8 +29,9 @@ struct statistics
     __u64 tcp_bypass;
     __u64 incoming_bytes;
     __u64 dropped_bytes;
+	__u64 bedrock_connections;
 };
-_Static_assert(sizeof(struct statistics) == 64, "statistics size mismatch!");
+_Static_assert(sizeof(struct statistics) == 72, "statistics size mismatch!");
 
 /*
  * Adds `amount` to every counter selected by `bitmask`.

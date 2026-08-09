@@ -1,20 +1,19 @@
 /*
- * minecraft_filter - XDP program protecting Minecraft Java Edition servers
- * against L7 (D)DoS attacks.
+ * minecraft_filter - XDP program protecting Minecraft Java Edition (TCP) 
+ * and Bedrock Edition / RakNet (UDP) servers against L7 (D)DoS attacks.
  *
- * Every TCP packet for the filtered port range runs through a small state
- * machine that validates the TCP handshake and the first Minecraft packets
- * of the connection (handshake, then status+ping or login). Connections that
- * complete the sequence are promoted to a verified fast path and are no
- * longer inspected; everything else is dropped at the driver level. New
- * connections are additionally rate limited per source ip. All map cleanup
- * happens in-kernel via bpf_timer, userspace never has to touch the maps.
+ * Enforces Zero-Trust state machines for both protocols:
+ * - TCP (Java): Handshake -> Status/Ping or Login state transitions.
+ * - UDP (Bedrock): Strict RakNet packet inspection, rate limiting, state tracking 
+ *   (Open Connection Request 1 -> 2), and verified frame-set checks.
  */
+
 #include <stddef.h>
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
 #include <linux/tcp.h>
+#include <linux/udp.h>
 #include <linux/in.h>
 #include <linux/time.h>
 #include <linux/errno.h>
@@ -88,7 +87,7 @@ static __s32 player_connection_idle_check(void *map, struct ipv4_flow_key *key, 
 }
 
 /* ------------------------------------------------------------------------
- * Per-ip connection throttle
+ * Per-ip connection throttle (LRU Hash to resist UDP spoofing map exhaustion)
  * --------------------------------------------------------------------- */
 
 struct throttle_entry
@@ -101,7 +100,7 @@ _Static_assert(sizeof(struct throttle_entry) == 24, "throttle_entry size mismatc
 
 struct
 {
-    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 65535);           
     __type(key, __u32);                   
     __type(value, struct throttle_entry); 
@@ -211,12 +210,193 @@ __s32 minecraft_filter(struct xdp_md *ctx)
         return XDP_DROP;
     }
 
-    if (ip->protocol != IPPROTO_TCP)
+    // Drop fragmented IP packets directly
+    if (ip->frag_off & bpf_htons(IP_OFFSET | IP_MF))
     {
-        return XDP_PASS;
+        return XDP_DROP;
     }
 
-    if (ip->frag_off & bpf_htons(IP_OFFSET))
+    const __u64 raw_packet_len = (__u64)(data_end - data);
+
+    struct statistics *stats_ptr = NULL;
+    if (PROMETHEUS)
+    {
+        __u32 key = 0;
+        stats_ptr = bpf_map_lookup_elem(&stats_map, &key);
+        if (!stats_ptr)
+        {
+            return XDP_DROP;
+        }
+    }
+
+#if IP_BLACKLIST
+    const __u32 src_ip_check = ip->saddr;
+    const __u8 *blacklisted = bpf_map_lookup_elem(&ip_blacklist, &src_ip_check);
+    if (blacklisted)
+    {
+        //count_stats(stats_ptr, BLACKLIST_HIT, 1);
+        count_stats(stats_ptr, DROPPED_BYTES, raw_packet_len);
+        count_stats(stats_ptr, DROPPED_PACKET, 1);
+        return XDP_DROP;
+    }
+#endif
+
+    /* ====================================================================
+     * RAKNET / BEDROCK UDP ZERO-TRUST FILTERING
+     * ==================================================================== */
+    if (ip->protocol == IPPROTO_UDP && BEDROCK_ENABLED)
+    {
+        const struct udphdr *udp = (const void *)ip + (ip->ihl * 4);
+        if ((const void *)(udp + 1) > data_end)
+        {
+            return XDP_DROP;
+        }
+
+        const __u16 dest_port = bpf_ntohs(udp->dest);
+        if (dest_port < BEDROCK_START_PORT || dest_port > BEDROCK_END_PORT)
+        {
+            return XDP_PASS;
+        }
+
+        const __u16 udp_len = bpf_ntohs(udp->len);
+        
+        // ZERO-TRUST RULE 1: Drop empty or truncated UDP packets
+        if (udp_len <= sizeof(struct udphdr))
+        {
+            goto drop;
+        }
+
+        const __u8 *udp_payload = (const __u8 *)(udp + 1);
+		// eBPF needs explicit proof that the 1st byte of the payload is inside the packet because its ass
+		if (udp_payload + 1 > (const __u8 *)data_end) 
+        {
+            goto drop;
+        }
+        const __u8 *udp_payload_end = (const __u8 *)udp + udp_len;
+        if (udp_payload_end > (const __u8 *)data_end || udp_payload >= udp_payload_end)
+        {
+            goto drop;
+        }
+
+        const __u32 src_ip = ip->saddr;
+        const struct ipv4_flow_key flow_key = gen_ipv4_flow_key(src_ip, ip->daddr, udp->source, udp->dest, IPPROTO_UDP);
+        const __u8 packet_id = udp_payload[0];
+
+        // ZERO-TRUST RULE 2: Verify packet payload type before passing established player traffic
+        struct player_entry *player = bpf_map_lookup_elem(&player_connection_map, &flow_key);
+        if (player)
+        {
+            if (inspect_raknet_frame_set(udp_payload, udp_payload_end, data_end))
+            {
+                player->packets++;
+                return XDP_PASS;
+            }
+            goto drop; // Block verified IPs sending non-RakNet payloads
+        }
+
+        // Apply rate limiter / connection throttle to unverified flows
+        if (HIT_COUNT)
+        {
+            struct throttle_entry *entry = bpf_map_lookup_elem(&connection_throttle, &src_ip);
+            if (entry)
+            {
+                if (entry->hits >= HIT_COUNT)
+                {
+                    goto drop;
+                }
+                __sync_fetch_and_add(&entry->hits, 1);
+            }
+            else
+            {
+                __u32 zero = 0;
+                __u64 *backoff = bpf_map_lookup_elem(&throttle_insert_backoff, &zero);
+                if (!backoff)
+                {
+                    goto drop;
+                }
+                const __u64 now = bpf_ktime_get_ns();
+                if (now < *backoff)
+                {
+                    goto drop;
+                }
+                const struct throttle_entry fresh = {.hits = 1, .pad = 0};
+                const long err = bpf_map_update_elem(&connection_throttle, &src_ip, &fresh, BPF_NOEXIST);
+                if (err < 0)
+                {
+                    if (err != -EEXIST)
+                    {
+                        *backoff = now + THROTTLE_BACKOFF_NS;
+                    }
+                    goto drop;
+                }
+                entry = bpf_map_lookup_elem(&connection_throttle, &src_ip);
+                if (!entry)
+                {
+                    goto drop;
+                }
+                if (bpf_timer_init(&entry->timer, &connection_throttle, CLOCK_MONOTONIC) < 0 ||
+                    bpf_timer_set_callback(&entry->timer, throttle_window_expired) < 0 ||
+                    bpf_timer_start(&entry->timer, HIT_COUNT_RESET_NS, 0) < 0)
+                {
+                    bpf_map_delete_elem(&connection_throttle, &src_ip);
+                    goto drop;
+                }
+            }
+        }
+
+        // ZERO-TRUST RULE 3: Strict RakNet protocol state verification
+
+        // 1. Unconnected Ping (0x01 or 0x02)
+        if (packet_id == RAKNET_ID_UNCONNECTED_PING || packet_id == RAKNET_ID_UNCONNECTED_PING_OPEN_CONNECTIONS)
+        {
+            if (!inspect_raknet_unconnected_ping(udp_payload, udp_payload_end, data_end))
+                goto drop;
+            return XDP_PASS;
+        }
+
+        // 2. Open Connection Request 1 (0x05)
+        if (packet_id == RAKNET_ID_OPEN_CONNECTION_REQUEST_1)
+        {
+            if (!inspect_raknet_open_conn_req_1(udp_payload, udp_payload_end, data_end))
+                goto drop;
+
+            const struct initial_state new_state = gen_initial_state(AWAIT_RAKNET_REQ2, 0, 0);
+            if (bpf_map_update_elem(&conntrack_map, &flow_key, &new_state, BPF_ANY) < 0)
+            {
+                goto drop;
+            }
+            return XDP_PASS;
+        }
+
+        // 3. Open Connection Request 2 (0x07)
+        if (packet_id == RAKNET_ID_OPEN_CONNECTION_REQUEST_2)
+        {
+            if (!inspect_raknet_open_conn_req_2(udp_payload, udp_payload_end, data_end))
+                goto drop;
+
+            // Enforce sequential handshake (Req 1 must precede Req 2)
+            struct initial_state *state = bpf_map_lookup_elem(&conntrack_map, &flow_key);
+            if (!state || state->state != AWAIT_RAKNET_REQ2)
+            {
+                goto drop;
+            }
+
+            return switch_to_verified(raw_packet_len, stats_ptr, &flow_key);
+        }
+
+        // 4. Initial Frame Sets/ACK/NACK before player connection map promotion completes
+        if (inspect_raknet_frame_set(udp_payload, udp_payload_end, data_end))
+        {
+            return XDP_PASS;
+        }
+
+        goto drop;
+    }
+
+    /* ====================================================================
+     * MINECRAFT JAVA TCP FILTERING
+     * ==================================================================== */
+    if (ip->protocol != IPPROTO_TCP)
     {
         return XDP_PASS;
     }
@@ -233,11 +413,6 @@ __s32 minecraft_filter(struct xdp_md *ctx)
         return XDP_PASS;
     }
 
-    if (ip->frag_off & bpf_htons(IP_MF))
-    {
-        return XDP_DROP;
-    }
-
     if (tcp->doff < 5)
     {
         return XDP_DROP;
@@ -249,31 +424,7 @@ __s32 minecraft_filter(struct xdp_md *ctx)
         return XDP_DROP;
     }
 
-    struct statistics *stats_ptr = NULL;
-    if (PROMETHEUS)
-    {
-        __u32 key = 0;
-        stats_ptr = bpf_map_lookup_elem(&stats_map, &key);
-        if (!stats_ptr)
-        {
-            return XDP_DROP;
-        }
-    }
-
-    const __u64 raw_packet_len = (__u64)(data_end - data);
     count_stats(stats_ptr, INCOMING_BYTES, raw_packet_len);
-
-#if IP_BLACKLIST
-    const __u32 src_ip_check = ip->saddr;
-    const __u8 *blacklisted = bpf_map_lookup_elem(&ip_blacklist, &src_ip_check);
-    if (blacklisted)
-    {
-        count_stats(stats_ptr, BLACKLIST_HIT, 1);
-        count_stats(stats_ptr, DROPPED_BYTES, raw_packet_len);
-        count_stats(stats_ptr, DROPPED_PACKET, 1);
-        return XDP_DROP;
-    }
-#endif
 
     const __u16 ip_tot_len = bpf_ntohs(ip->tot_len);
     const __u32 headers_len = (ip->ihl * 4) + tcp_hdr_len;
@@ -285,7 +436,7 @@ __s32 minecraft_filter(struct xdp_md *ctx)
     }
 
     const __u32 src_ip = ip->saddr;
-    const struct ipv4_flow_key flow_key = gen_ipv4_flow_key(src_ip, ip->daddr, tcp->source, tcp->dest);
+    const struct ipv4_flow_key flow_key = gen_ipv4_flow_key(src_ip, ip->daddr, tcp->source, tcp->dest, IPPROTO_TCP);
 
     if (tcp->syn)
     {
@@ -376,7 +527,6 @@ __s32 minecraft_filter(struct xdp_md *ctx)
     }
 
     const __u8 *tcp_payload = (const __u8 *)tcp + tcp_hdr_len;
-
     const __u16 tcp_payload_len = ip_tot_len - headers_len;
     const __u8 *tcp_payload_end = tcp_payload + tcp_payload_len;
 

@@ -33,6 +33,7 @@ enum connection_state
     PING_COMPLETE = 7,
     DIRECT_READ_STATUS_REQUEST = 8,
     DIRECT_READ_LOGIN = 9,
+	AWAIT_RAKNET_REQ2 = 10, // NEW: RakNet State
 };
 
 /*
@@ -96,8 +97,10 @@ struct ipv4_flow_key
     const __u32 dst_ip;
     const __u16 src_port;
     const __u16 dst_port;
+    const __u8  protocol; // IPPROTO_TCP (6) or IPPROTO_UDP (17)
+    const __u8  pad[3];   // 4-byte align for BPF verifier
 };
-_Static_assert(sizeof(struct ipv4_flow_key) == 12, "ipv4_flow_key size mismatch!");
+_Static_assert(sizeof(struct ipv4_flow_key) == 16, "ipv4_flow_key size mismatch!");
 
 // per-connection tracking data while the handshake sequence is inspected
 struct initial_state
@@ -109,13 +112,16 @@ struct initial_state
 };
 _Static_assert(sizeof(struct initial_state) == 12, "initial_state size mismatch!");
 
-static __always_inline struct ipv4_flow_key gen_ipv4_flow_key(const __u32 src_ip, const __u32 dst_ip, const __u16 src_port, const __u16 dst_port)
+static __always_inline struct ipv4_flow_key gen_ipv4_flow_key(const __u32 src_ip, const __u32 dst_ip, const __u16 src_port, const __u16 dst_port, const __u8 protocol)
 {
     struct ipv4_flow_key key = {
         .src_ip = src_ip,
         .dst_ip = dst_ip,
         .src_port = src_port,
-        .dst_port = dst_port};
+        .dst_port = dst_port,
+        .protocol = protocol,
+        .pad = {0, 0, 0}
+    };
     return key;
 }
 

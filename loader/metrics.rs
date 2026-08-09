@@ -65,10 +65,11 @@ statistics! {
     tcp_bypass      => "minecraft_tcp_bypass", "Total TCP bypass attempts";
     incoming_bytes  => "minecraft_incoming_bytes", "Total incoming bytes";
     dropped_bytes   => "minecraft_dropped_bytes", "Total dropped bytes";
+	bedrock_connections => "minecraft_bedrock_connections", "Total Bedrock connections";
 }
 
 // compile-time layout check, mirrors the _Static_assert in xdp/stats.h
-const _: () = assert!(std::mem::size_of::<Statistics>() == 64);
+const _: () = assert!(std::mem::size_of::<Statistics>() == 72);
 
 static COUNTERS: LazyLock<Counters> = LazyLock::new(Counters::new);
 

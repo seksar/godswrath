@@ -1,10 +1,6 @@
 use std::process::Command;
 
-/// Compiles the eBPF program to `xdp/minecraft_filter.o`, which `loader/ebpf.rs`
-/// embeds into the loader binary at compile time.
 fn main() {
-    // explicit file list on purpose: watching the whole xdp/ directory would
-    // also watch the generated .o and recompile on every build
     for source in [
         "xdp/minecraft_filter.c",
         "xdp/common.h",
@@ -16,21 +12,34 @@ fn main() {
         println!("cargo:rerun-if-changed={source}");
     }
 
+    // Base arguments
+    let mut args = vec![
+        "-Wall",
+        "-Wextra",
+        "-Wno-language-extension-token",
+        "-O2",
+        "-g",
+        "-target",
+        "bpf",
+        "-mcpu=v3",
+        "-c",
+        "minecraft_filter.c",
+        "-o",
+        "minecraft_filter.o",
+    ];
+
+    // Read Cargo features and pass them as C preprocessor macros
+    if std::env::var("CARGO_FEATURE_IP_BLACKLIST").is_ok() {
+        args.push("-DIP_BLACKLIST=1");
+    }
+    
+    // Add PROMETHEUS_METRICS feature bridge if needed in your C code
+    if std::env::var("CARGO_FEATURE_PROMETHEUS_METRICS").is_ok() {
+        args.push("-DPROMETHEUS_METRICS=1");
+    }
+
     let output = Command::new("clang")
-        .args([
-            "-Wall",
-            "-Wextra",
-            "-Wno-language-extension-token",
-            "-O2",
-            "-g",
-            "-target",
-            "bpf",
-            "-mcpu=v3",
-            "-c",
-            "minecraft_filter.c",
-            "-o",
-            "minecraft_filter.o",
-        ])
+        .args(&args)
         .current_dir("xdp")
         .output()
         .expect("failed to run clang, is LLVM/clang installed?");
